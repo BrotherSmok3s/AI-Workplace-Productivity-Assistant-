@@ -28,3 +28,11 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- AI calls live in `src/lib/ai.server.ts` and go through `@lovable.dev/ai-gateway`; tools reach them via server functions in `src/lib/ai.functions.ts`, and the chat stream via `src/routes/api/chat.ts`. Why: the AI key must stay on the server.
+- Input rules and result shapes for every tool live in `src/lib/ai-schemas.ts`, shared by forms and server. Why: one definition validates both sides.
+- No database, sign-in or server-side storage. Chat messages stay in memory only (`src/lib/chat-store.ts`); activity counts use browser storage via `src/lib/local-store.ts`. Why: the owner ruled out a backend and saved chats.
+- The chat screen is loaded with `React.lazy` behind `<ClientOnly>`. Why: its rich-text renderer is large and browser-only.
+- Tool pages are built from `src/components/tool-ui.tsx` (page frame, result card with loading/error/empty states, editable text). Why: every tool must offer edit, copy and regenerate the same way.
