@@ -85,11 +85,12 @@ function errorCode(body: unknown): string {
 async function* streamEvents(
   body: ReadableStream<Uint8Array>,
 ): AsyncGenerator<Record<string, unknown>> {
-  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
   let buffer = "";
   for (;;) {
     const { done, value } = await reader.read();
-    if (value) buffer += value.replace(/\r\n/g, "\n");
+    if (value) buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
     let end = buffer.indexOf("\n\n");
     while (end !== -1) {
       const data = buffer
