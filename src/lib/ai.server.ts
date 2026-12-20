@@ -1,12 +1,4 @@
 import {
-  GatewayError,
-  PaymentRequiredError,
-  PermissionDeniedError,
-  RateLimitError,
-  streamResponse,
-} from "@lovable.dev/ai-gateway";
-
-import {
   emailOutputSchema,
   meetingOutputSchema,
   plannerOutputSchema,
@@ -22,18 +14,102 @@ import {
   type ResearchOutput,
 } from "./ai-schemas";
 
+// The app calls OpenAI with the owner's own key, read from the server's secrets.
+const OPENAI_URL = "https://api.openai.com/v1/responses";
+const OPENAI_MODEL = "gpt-6.3-astra";
+
+/** A failed call to the AI provider; `code` is the provider's own error code when it sent one. */
+export class AiServiceError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(`AI provider error ${status} ${code}`);
+  }
+}
+
 /** A message safe to show the user; provider details stay in the server log. */
 export function describeAiError(error: unknown): string {
-  if (error instanceof PaymentRequiredError) {
-    return "The AI credits for this workspace have run out. Add credits, then try again.";
-  }
-  if (error instanceof RateLimitError) {
-    return "The AI service is busy right now. Wait a moment, then try again.";
-  }
-  if (error instanceof PermissionDeniedError) {
-    return "The AI service isn't available for this workspace at the moment.";
+  if (error instanceof AiServiceError) {
+    if (error.code === "missing_key") {
+      return "The app's OpenAI key hasn't been added yet. Add it in the project's secrets, then try again.";
+    }
+    if (error.status === 401) {
+      return "OpenAI didn't accept the app's key. Check that it was entered correctly.";
+    }
+    if (error.code === "insufficient_quota" || error.status === 402) {
+      return "The OpenAI account behind this app has no usage left. Add billing or credit at OpenAI, then try again.";
+    }
+    if (error.status === 429) {
+      return "The AI service is busy right now. Wait a moment, then try again.";
+    }
+    if (error.status === 403 || error.status === 404) {
+      return "The OpenAI account behind this app can't use the selected AI model.";
+    }
   }
   return "The AI service couldn't complete this request. Please try again.";
+}
+
+export function logAiError(label: string, error: unknown) {
+  console.error(`[ai:${label}]`, error instanceof AiServiceError ? error.message : error);
+}
+
+/** Starts a streamed OpenAI response; resolves once OpenAI has accepted the request. */
+export async function openAiStream(
+  payload: Record<string, unknown>,
+): Promise<ReadableStream<Uint8Array>> {
+  const key = process.env["OPENAI_API_KEY"];
+  if (!key) throw new AiServiceError(0, "missing_key");
+  const response = await fetch(OPENAI_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ ...payload, model: OPENAI_MODEL, stream: true, store: false }),
+  });
+  if (!response.ok || !response.body) {
+    const body: unknown = await response.json().catch(() => null);
+    throw new AiServiceError(response.status, errorCode(body));
+  }
+  return response.body;
+}
+
+function errorCode(body: unknown): string {
+  if (typeof body !== "object" || body === null || !("error" in body)) return "unknown";
+  const error = body.error;
+  if (typeof error !== "object" || error === null) return "unknown";
+  if ("code" in error && typeof error.code === "string") return error.code;
+  if ("type" in error && typeof error.type === "string") return error.type;
+  return "unknown";
+}
+
+/** Reads the events of a streamed response, one parsed object at a time. */
+async function* streamEvents(
+  body: ReadableStream<Uint8Array>,
+): AsyncGenerator<Record<string, unknown>> {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) buffer += value.replace(/\r\n/g, "\n");
+    let end = buffer.indexOf("\n\n");
+    while (end !== -1) {
+      const data = buffer
+        .slice(0, end)
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trimStart())
+        .join("\n");
+      buffer = buffer.slice(end + 2);
+      end = buffer.indexOf("\n\n");
+      if (!data || data === "[DONE]") continue;
+      try {
+        const event: unknown = JSON.parse(data);
+        if (typeof event === "object" && event !== null) yield event as Record<string, unknown>;
+      } catch {
+        // A partial or non-JSON frame carries nothing to read.
+      }
+    }
+    if (done) return;
+  }
 }
 
 type JsonSchema = Record<string, unknown>;
@@ -56,8 +132,7 @@ async function runJson<T>(options: {
   input: string;
 }): Promise<AiResult<T>> {
   try {
-    const stream = await streamResponse({
-      model: "openai/gpt-6-astra",
+    const stream = await openAiStream({
       instructions: options.instructions,
       input: [{ role: "user", content: options.input }],
       text: {
@@ -66,9 +141,14 @@ async function runJson<T>(options: {
     });
     let text = "";
     let refused = false;
-    for await (const event of stream) {
-      if (event.type === "response.output_text.delta") text += event.delta;
-      else if (event.type === "response.refusal.delta") refused = true;
+    for await (const event of streamEvents(stream)) {
+      const type = event["type"];
+      const delta = event["delta"];
+      if (type === "response.output_text.delta" && typeof delta === "string") text += delta;
+      else if (type === "response.refusal.delta") refused = true;
+      else if (type === "error" || type === "response.failed") {
+        throw new AiServiceError(502, "stream_failed");
+      }
     }
     if (!text) {
       return {
@@ -80,10 +160,7 @@ async function runJson<T>(options: {
     }
     return { ok: true, data: options.parse(JSON.parse(text)) };
   } catch (error) {
-    console.error(
-      `[ai:${options.name}]`,
-      error instanceof GatewayError ? JSON.stringify(error.toJSON()) : error,
-    );
+    logAiError(options.name, error);
     return { ok: false, error: describeAiError(error) };
   }
 }

@@ -1,8 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { GatewayError, streamResponse } from "@lovable.dev/ai-gateway";
 
 import { chatRequestSchema } from "@/lib/ai-schemas";
-import { CHAT_INSTRUCTIONS, describeAiError } from "@/lib/ai.server";
+import {
+  AiServiceError,
+  CHAT_INSTRUCTIONS,
+  describeAiError,
+  logAiError,
+  openAiStream,
+} from "@/lib/ai.server";
 
 // Streams the chatbot's reply to the chat screen as the model's own events.
 export const Route = createFileRoute("/api/chat")({
@@ -17,18 +22,17 @@ export const Route = createFileRoute("/api/chat")({
           );
         }
         try {
-          const stream = await streamResponse({
-            model: "openai/gpt-6-astra",
+          const stream = await openAiStream({
             instructions: CHAT_INSTRUCTIONS(parsed.data.today),
             input: parsed.data.messages.map((m) => ({ role: m.role, content: m.text })),
           });
-          return stream.toResponse({ headers: { "Cache-Control": "no-store" } });
+          return new Response(stream, {
+            headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+          });
         } catch (error) {
-          console.error(
-            "[ai:chat]",
-            error instanceof GatewayError ? JSON.stringify(error.toJSON()) : error,
-          );
-          const status = error instanceof GatewayError ? (error.httpStatus ?? 502) : 500;
+          logAiError("chat", error);
+          const upstream = error instanceof AiServiceError ? error.status : 0;
+          const status = upstream >= 400 && upstream < 600 ? upstream : 502;
           return Response.json({ error: describeAiError(error) }, { status });
         }
       },

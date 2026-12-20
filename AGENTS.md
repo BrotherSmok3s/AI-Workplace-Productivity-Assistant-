@@ -31,7 +31,7 @@ use the editor.
 
 ## Project rules
 
-- AI calls live in `src/lib/ai.server.ts` and go through `@lovable.dev/ai-gateway`; tools reach them via server functions in `src/lib/ai.functions.ts`, and the chat stream via `src/routes/api/chat.ts`. Why: the AI key must stay on the server.
+- AI calls live in `src/lib/ai.server.ts` and go straight to the OpenAI Responses API with the owner's `OPENAI_API_KEY` secret (plain `fetch`, no SDK); tools reach them via server functions in `src/lib/ai.functions.ts`, and the chat stream via `src/routes/api/chat.ts`. Why: the owner chose their own OpenAI key over Lovable AI credits, and the key must stay on the server.
 - Input rules and result shapes for every tool live in `src/lib/ai-schemas.ts`, shared by forms and server. Why: one definition validates both sides.
 - No database, sign-in or server-side storage. Chat messages stay in memory only (`src/lib/chat-store.ts`); activity counts use browser storage via `src/lib/local-store.ts`. Why: the owner ruled out a backend and saved chats.
 - The chat screen is loaded with `React.lazy` behind `<ClientOnly>`. Why: its rich-text renderer is large and browser-only.

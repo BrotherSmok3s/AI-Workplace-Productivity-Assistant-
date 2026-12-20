@@ -1,3 +1,3 @@
 # Roadmap
 
-- [ ] Confirm all five AI tools return live results — waits on AI credits being added to the workspace (the AI service currently answers "credits required").
+- [ ] Confirm all five AI tools return live results — waits on the owner adding their OpenAI key (OPENAI_API_KEY) and that OpenAI account having usage available.
