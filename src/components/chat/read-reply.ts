@@ -1,6 +1,8 @@
 /** An error whose message is safe to show in the chat. */
 export class ChatError extends Error {}
 
+const NO_USAGE =
+  "The OpenAI account behind this app has no usage left. Add billing or credit at OpenAI, then try again.";
 const GENERIC = "The assistant couldn't reply. Please try again.";
 
 /**
@@ -53,7 +55,10 @@ export async function readReply(
     } else if (type === "response.refusal.done") {
       throw new ChatError("The assistant declined that request. Try rephrasing it.");
     } else if (type === "error" || type === "response.failed" || "error" in event) {
-      throw new ChatError(GENERIC);
+      // OpenAI reports an empty account balance inside the stream.
+      throw new ChatError(
+        JSON.stringify(event).includes('"insufficient_quota"') ? NO_USAGE : GENERIC,
+      );
     }
   };
 

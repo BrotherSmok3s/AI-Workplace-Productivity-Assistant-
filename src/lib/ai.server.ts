@@ -28,6 +28,8 @@ export class AiServiceError extends Error {
   }
 }
 
+const GENERIC_AI_ERROR = "The AI service couldn't complete this request. Please try again.";
+
 /** A message safe to show the user; provider details stay in the server log. */
 export function describeAiError(error: unknown): string {
   if (error instanceof AiServiceError) {
@@ -37,9 +39,10 @@ export function describeAiError(error: unknown): string {
     if (error.status === 401) {
       return "OpenAI didn't accept the app's key. Check that it was entered correctly.";
     }
-    if (error.code === "insufficient_quota" || error.status === 402) {
+    if (error.code === "insufficient_quota") {
       return "The OpenAI account behind this app has no usage left. Add billing or credit at OpenAI, then try again.";
     }
+    if (error.status === 402) return GENERIC_AI_ERROR;
     if (error.status === 429) {
       return "The AI service is busy right now. Wait a moment, then try again.";
     }
@@ -47,7 +50,7 @@ export function describeAiError(error: unknown): string {
       return "The OpenAI account behind this app can't use the selected AI model.";
     }
   }
-  return "The AI service couldn't complete this request. Please try again.";
+  return GENERIC_AI_ERROR;
 }
 
 export function logAiError(label: string, error: unknown) {
@@ -76,6 +79,7 @@ function errorCode(body: unknown): string {
   if (typeof body !== "object" || body === null || !("error" in body)) return "unknown";
   const error = body.error;
   if (typeof error !== "object" || error === null) return "unknown";
+  if ("type" in error && error.type === "insufficient_quota") return "insufficient_quota";
   if ("code" in error && typeof error.code === "string") return error.code;
   if ("type" in error && typeof error.type === "string") return error.type;
   return "unknown";
@@ -148,7 +152,9 @@ async function runJson<T>(options: {
       if (type === "response.output_text.delta" && typeof delta === "string") text += delta;
       else if (type === "response.refusal.delta") refused = true;
       else if (type === "error" || type === "response.failed") {
-        throw new AiServiceError(502, "stream_failed");
+        // OpenAI reports some failures, such as an empty balance, inside the stream.
+        const code = errorCode(type === "error" ? event : event["response"]);
+        throw new AiServiceError(code === "unknown" ? 502 : 402, code);
       }
     }
     if (!text) {
