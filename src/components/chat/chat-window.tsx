@@ -147,7 +147,7 @@ export default function ChatWindow() {
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 pt-4 sm:px-6">
         <div className="min-w-0">
           <h1 className="truncate text-lg font-semibold tracking-tight">Workplace Chatbot</h1>
-          <p className="truncate text-xs text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             This conversation isn't saved. It clears when you reload or start over.
           </p>
         </div>
