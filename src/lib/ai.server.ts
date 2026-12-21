@@ -16,8 +16,10 @@ import {
 
 // The app calls Google Gemini with the owner's own key, read from the server's secrets.
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-// A model Google offers on the Gemini API's free tier.
-const GEMINI_MODEL = "gemini-3.8-flash";
+// Models Google offers on the Gemini API's free tier, best first. When one is
+// overloaded or out of allowance, the next is tried.
+const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+const ATTEMPT_LIMIT_MS = 25_000;
 
 /** A failed call to the AI provider; `code` is the provider's own error code when it sent one. */
 export class AiServiceError extends Error {
@@ -74,30 +76,53 @@ async function callGemini(
   const key = process.env["GEMINI_API_KEY"];
   if (!key) throw new AiServiceError(0, "missing_key");
   const query = method === "streamGenerateContent" ? "?alt=sse" : "";
-  const response = await fetch(`${GEMINI_BASE}/${GEMINI_MODEL}:${method}${query}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: payload.instructions }] },
-      contents: payload.messages.map((m) => ({
-        role: m.role === "assistant" ? "model" : "user",
-        parts: [{ text: m.text }],
-      })),
-      ...(payload.schema
-        ? {
-            generationConfig: {
-              responseMimeType: "application/json",
-              responseSchema: payload.schema,
-            },
-          }
-        : {}),
-    }),
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: payload.instructions }] },
+    contents: payload.messages.map((m) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: m.text }],
+    })),
+    ...(payload.schema
+      ? {
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: payload.schema,
+          },
+        }
+      : {}),
   });
-  if (!response.ok) {
-    const body: unknown = await response.json().catch(() => null);
-    throw new AiServiceError(response.status, errorCode(body));
+  let failure = new AiServiceError(503, "UNAVAILABLE");
+  for (const model of GEMINI_MODELS) {
+    // An overloaded model can hang without answering, so each attempt has a time limit
+    // for Google to start replying; a reply that has started is read to its end.
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), ATTEMPT_LIMIT_MS);
+    let response: Response;
+    try {
+      response = await fetch(`${GEMINI_BASE}/${model}:${method}${query}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body,
+        signal: limit.signal,
+      });
+    } catch (error) {
+      if (!limit.signal.aborted) throw error;
+      failure = new AiServiceError(503, "timeout");
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.ok) return response;
+    const details: unknown = await response.json().catch(() => null);
+    failure = new AiServiceError(response.status, errorCode(details));
+    if (!shouldTryNextModel(failure)) break;
   }
-  return response;
+  throw failure;
+}
+
+/** True when the failure belongs to one model (busy or out of allowance), not to the key or the request. */
+export function shouldTryNextModel(error: AiServiceError): boolean {
+  return error.status === 429 || error.status === 500 || error.status === 503;
 }
 
 function errorCode(body: unknown): string {
