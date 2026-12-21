@@ -6,10 +6,10 @@ import {
   CHAT_INSTRUCTIONS,
   describeAiError,
   logAiError,
-  openAiStream,
+  geminiTextStream,
 } from "@/lib/ai.server";
 
-// Streams the chatbot's reply to the chat screen as the model's own events.
+// Streams the chatbot's reply to the chat screen as plain text.
 export const Route = createFileRoute("/api/chat")({
   server: {
     handlers: {
@@ -22,12 +22,12 @@ export const Route = createFileRoute("/api/chat")({
           );
         }
         try {
-          const stream = await openAiStream({
+          const stream = await geminiTextStream({
             instructions: CHAT_INSTRUCTIONS(parsed.data.today),
-            input: parsed.data.messages.map((m) => ({ role: m.role, content: m.text })),
+            messages: parsed.data.messages,
           });
           return new Response(stream, {
-            headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+            headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
           });
         } catch (error) {
           logAiError("chat", error);

@@ -14,9 +14,10 @@ import {
   type ResearchOutput,
 } from "./ai-schemas";
 
-// The app calls OpenAI with the owner's own key, read from the server's secrets.
-const OPENAI_URL = "https://api.openai.com/v1/responses";
-const OPENAI_MODEL = "gpt-6.3-astra";
+// The app calls Google Gemini with the owner's own key, read from the server's secrets.
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+// A model Google offers on the Gemini API's free tier.
+const GEMINI_MODEL = "gemini-3.8-flash";
 
 /** A failed call to the AI provider; `code` is the provider's own error code when it sent one. */
 export class AiServiceError extends Error {
@@ -34,20 +35,19 @@ const GENERIC_AI_ERROR = "The AI service couldn't complete this request. Please 
 export function describeAiError(error: unknown): string {
   if (error instanceof AiServiceError) {
     if (error.code === "missing_key") {
-      return "The app's OpenAI key hasn't been added yet. Add it in the project's secrets, then try again.";
+      return "The app's Gemini key hasn't been added yet. Add it in the project's secrets, then try again.";
     }
-    if (error.status === 401) {
-      return "OpenAI didn't accept the app's key. Check that it was entered correctly.";
+    if (error.code === "invalid_key" || error.status === 401) {
+      return "Google didn't accept the app's Gemini key. Check that it was entered correctly.";
     }
-    if (error.code === "insufficient_quota") {
-      return "The OpenAI account behind this app has no usage left. Add billing or credit at OpenAI, then try again.";
-    }
-    if (error.status === 402) return GENERIC_AI_ERROR;
     if (error.status === 429) {
-      return "The AI service is busy right now. Wait a moment, then try again.";
+      return "The free Gemini allowance is used up for the moment. Wait a minute and try again; daily limits reset overnight.";
     }
     if (error.status === 403 || error.status === 404) {
-      return "The OpenAI account behind this app can't use the selected AI model.";
+      return "The Gemini key behind this app can't use the selected AI model.";
+    }
+    if (error.status === 500 || error.status === 503) {
+      return "Gemini is busy right now. Wait a moment, then try again.";
     }
   }
   return GENERIC_AI_ERROR;
@@ -57,32 +57,81 @@ export function logAiError(label: string, error: unknown) {
   console.error(`[ai:${label}]`, error instanceof AiServiceError ? error.message : error);
 }
 
-/** Starts a streamed OpenAI response; resolves once OpenAI has accepted the request. */
-export async function openAiStream(
-  payload: Record<string, unknown>,
-): Promise<ReadableStream<Uint8Array>> {
-  const key = process.env["OPENAI_API_KEY"];
+type JsonSchema = Record<string, unknown>;
+
+type GeminiPayload = {
+  instructions: string;
+  messages: { role: "user" | "assistant"; text: string }[];
+  /** When set, the reply is JSON in this shape. */
+  schema?: JsonSchema;
+};
+
+/** Sends one request to Gemini; resolves once Google has accepted it. */
+async function callGemini(
+  method: "generateContent" | "streamGenerateContent",
+  payload: GeminiPayload,
+): Promise<Response> {
+  const key = process.env["GEMINI_API_KEY"];
   if (!key) throw new AiServiceError(0, "missing_key");
-  const response = await fetch(OPENAI_URL, {
+  const query = method === "streamGenerateContent" ? "?alt=sse" : "";
+  const response = await fetch(`${GEMINI_BASE}/${GEMINI_MODEL}:${method}${query}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-    body: JSON.stringify({ ...payload, model: OPENAI_MODEL, stream: true, store: false }),
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: payload.instructions }] },
+      contents: payload.messages.map((m) => ({
+        role: m.role === "assistant" ? "model" : "user",
+        parts: [{ text: m.text }],
+      })),
+      ...(payload.schema
+        ? {
+            generationConfig: {
+              responseMimeType: "application/json",
+              responseSchema: payload.schema,
+            },
+          }
+        : {}),
+    }),
   });
-  if (!response.ok || !response.body) {
+  if (!response.ok) {
     const body: unknown = await response.json().catch(() => null);
     throw new AiServiceError(response.status, errorCode(body));
   }
-  return response.body;
+  return response;
 }
 
 function errorCode(body: unknown): string {
-  if (typeof body !== "object" || body === null || !("error" in body)) return "unknown";
-  const error = body.error;
-  if (typeof error !== "object" || error === null) return "unknown";
-  if ("type" in error && error.type === "insufficient_quota") return "insufficient_quota";
-  if ("code" in error && typeof error.code === "string") return error.code;
-  if ("type" in error && typeof error.type === "string") return error.type;
-  return "unknown";
+  if (JSON.stringify(body ?? null).includes("API_KEY_INVALID")) return "invalid_key";
+  const error = field(body, "error");
+  const status = field(error, "status");
+  return typeof status === "string" ? status : "unknown";
+}
+
+function field(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) return undefined;
+  return (value as Record<string, unknown>)[key];
+}
+
+/** The text of a Gemini reply or of one streamed piece of it. */
+function candidateText(reply: unknown): string {
+  const candidates = field(reply, "candidates");
+  if (!Array.isArray(candidates)) return "";
+  const parts = field(field(candidates[0], "content"), "parts");
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .map((part: unknown) => {
+      const text = field(part, "text");
+      return typeof text === "string" && field(part, "thought") !== true ? text : "";
+    })
+    .join("");
+}
+
+/** True when Gemini stopped because of its safety rules. */
+function wasBlocked(reply: unknown): boolean {
+  if (field(field(reply, "promptFeedback"), "blockReason")) return true;
+  const candidates = field(reply, "candidates");
+  const reason = Array.isArray(candidates) ? field(candidates[0], "finishReason") : undefined;
+  return reason === "SAFETY" || reason === "PROHIBITED_CONTENT" || reason === "BLOCKLIST";
 }
 
 /** Reads the events of a streamed response, one parsed object at a time. */
@@ -92,41 +141,68 @@ async function* streamEvents(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (value) buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-    let end = buffer.indexOf("\n\n");
-    while (end !== -1) {
-      const data = buffer
-        .slice(0, end)
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      buffer = buffer.slice(end + 2);
-      end = buffer.indexOf("\n\n");
-      if (!data || data === "[DONE]") continue;
-      try {
-        const event: unknown = JSON.parse(data);
-        if (typeof event === "object" && event !== null) yield event as Record<string, unknown>;
-      } catch {
-        // A partial or non-JSON frame carries nothing to read.
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (value) buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      if (done) buffer += "\n\n";
+      let end = buffer.indexOf("\n\n");
+      while (end !== -1) {
+        const data = buffer
+          .slice(0, end)
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        buffer = buffer.slice(end + 2);
+        end = buffer.indexOf("\n\n");
+        if (!data || data === "[DONE]") continue;
+        try {
+          const event: unknown = JSON.parse(data);
+          if (typeof event === "object" && event !== null) yield event as Record<string, unknown>;
+        } catch {
+          // A partial or non-JSON frame carries nothing to read.
+        }
       }
+      if (done) return;
     }
-    if (done) return;
+  } finally {
+    reader.cancel().catch(() => undefined);
   }
 }
 
-type JsonSchema = Record<string, unknown>;
+/** Starts a streamed chat reply and returns its text as it is written. */
+export async function geminiTextStream(
+  payload: GeminiPayload,
+): Promise<ReadableStream<Uint8Array>> {
+  const response = await callGemini("streamGenerateContent", payload);
+  if (!response.body) throw new AiServiceError(502, "empty_stream");
+  const events = streamEvents(response.body);
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        for (;;) {
+          const next = await events.next();
+          if (next.done) return controller.close();
+          const text = candidateText(next.value);
+          if (text) return controller.enqueue(encoder.encode(text));
+        }
+      } catch (error) {
+        logAiError("chat", error);
+        controller.error(error);
+      }
+    },
+    async cancel() {
+      await events.return(undefined);
+    },
+  });
+}
+
 const str = { type: "string" } as const;
 const strList = { type: "array", items: str } as const;
 function obj(properties: Record<string, unknown>): JsonSchema {
-  return {
-    type: "object",
-    additionalProperties: false,
-    required: Object.keys(properties),
-    properties,
-  };
+  return { type: "object", required: Object.keys(properties), properties };
 }
 
 async function runJson<T>(options: {
@@ -137,30 +213,17 @@ async function runJson<T>(options: {
   input: string;
 }): Promise<AiResult<T>> {
   try {
-    const stream = await openAiStream({
+    const response = await callGemini("generateContent", {
       instructions: options.instructions,
-      input: [{ role: "user", content: options.input }],
-      text: {
-        format: { type: "json_schema", name: options.name, schema: options.schema, strict: true },
-      },
+      messages: [{ role: "user", text: options.input }],
+      schema: options.schema,
     });
-    let text = "";
-    let refused = false;
-    for await (const event of streamEvents(stream)) {
-      const type = event["type"];
-      const delta = event["delta"];
-      if (type === "response.output_text.delta" && typeof delta === "string") text += delta;
-      else if (type === "response.refusal.delta") refused = true;
-      else if (type === "error" || type === "response.failed") {
-        // OpenAI reports some failures, such as an empty balance, inside the stream.
-        const code = errorCode(type === "error" ? event : event["response"]);
-        throw new AiServiceError(code === "unknown" ? 502 : 402, code);
-      }
-    }
+    const reply: unknown = await response.json();
+    const text = candidateText(reply);
     if (!text) {
       return {
         ok: false,
-        error: refused
+        error: wasBlocked(reply)
           ? "The assistant declined this request. Try rephrasing it."
           : "The AI returned an empty response. Please try again.",
       };
